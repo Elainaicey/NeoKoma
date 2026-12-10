@@ -1,6 +1,9 @@
 # Keep NeoSekai extension entry point class resolved reflectively via AndroidManifest
 -keep class eu.kanade.tachiyomi.extension.all.neosekai.NeoSekai { <init>(); }
 
+# Deprecated RxJava 1.x stubs inside compileOnly tachiyomix:1.6.0 are unused at runtime
+-dontwarn rx.**
+
 # Keep enums
 -keepclassmembers enum * {
     public static **[] values();
