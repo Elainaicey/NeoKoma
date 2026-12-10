@@ -133,7 +133,9 @@ class ApiRetryInterceptor(
             return headerWaitMs ?: baseBackoffMs
         }
 
-        val contentType = response.header("Content-Type").orEmpty()
+        val contentType = response.header("Content-Type")
+            ?: response.body.contentType()?.toString()
+            ?: ""
         if (!contentType.contains("json", ignoreCase = true)) {
             return null
         }
