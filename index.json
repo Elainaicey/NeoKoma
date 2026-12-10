@@ -1,0 +1,39 @@
+{
+  "name": "NeoKoma",
+  "badgeLabel": "NeoKoma",
+  "signingKey": "f49e6b56947f5e7e26659723d25c2e254fa2544ff584f6003000f5199599e8fe",
+  "contact": {
+    "website": "https://github.com/Elainaicey/NeoKoma",
+    "discord": null
+  },
+  "iconUrl": "https://raw.githubusercontent.com/Elainaicey/NeoKoma/repo/icon/eu.kanade.tachiyomi.extension.all.neosekai.png",
+  "extensionList": {
+    "extensions": [
+      {
+        "name": "NeoSekai",
+        "packageName": "eu.kanade.tachiyomi.extension.all.neosekai",
+        "resources": {
+          "apkUrl": "https://raw.githubusercontent.com/Elainaicey/NeoKoma/repo/apk/neosekai-v1.6.1.apk",
+          "iconUrl": "https://raw.githubusercontent.com/Elainaicey/NeoKoma/repo/icon/eu.kanade.tachiyomi.extension.all.neosekai.png"
+        },
+        "extensionLib": "1.6",
+        "versionCode": 1,
+        "versionName": "1.6.1",
+        "contentWarning": "MIXED",
+        "sources": [
+          {
+            "id": 1397646813095350053,
+            "name": "NeoSekai",
+            "language": "all",
+            "homeUrl": "https://neosek.ai",
+            "mirrorUrls": [
+              "https://api.neosek.ai"
+            ],
+            "message": null
+          }
+        ]
+      }
+    ]
+  },
+  "extensionListUrl": null
+}
