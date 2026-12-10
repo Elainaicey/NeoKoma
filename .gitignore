@@ -1,0 +1,20 @@
+# Gradle & Build
+.gradle/
+build/
+**/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Signing keys (never commit private keystores!)
+*.jks
+*.keystore
+*.p12
+signing.properties
+
+# Generated repo artifacts
+repo-dist/

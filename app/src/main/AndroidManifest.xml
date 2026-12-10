@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:name="tachiyomi.extension" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Tachiyomi: ${extName}">
+
+        <!-- TachiyomiX 1.6+ metadata (Mihon 0.20.1+, Komikku, TachiyomiSY) -->
+        <meta-data
+            android:name="tachiyomix.name"
+            android:value="${extName}" />
+        <meta-data
+            android:name="tachiyomix.contentWarning"
+            android:value="${extContentWarning}" />
+        <meta-data
+            android:name="tachiyomix.extensionLib"
+            android:value="${extLibVersion}" />
+
+        <!-- Extension entry point class -->
+        <meta-data
+            android:name="tachiyomi.extension.class"
+            android:value="${extClass}" />
+
+        <!-- Legacy NSFW flag for fork compatibility -->
+        <meta-data
+            android:name="tachiyomi.extension.nsfw"
+            android:value="${extNsfwLegacy}" />
+    </application>
+</manifest>

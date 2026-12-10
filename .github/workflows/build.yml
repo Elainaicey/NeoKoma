@@ -1,0 +1,110 @@
+name: Build & Publish Mihon Extension
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release signing keystore (if configured)
+        if: ${{ secrets.SIGNING_KEY_BASE64 != '' }}
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+        run: |
+          echo "$SIGNING_KEY_BASE64" | base64 --decode > signingkey.jks
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build release APK
+        env:
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Locate built APK & extract metadata
+        id: meta
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "Release APK not found!"
+            exit 1
+          fi
+          VERSION_CODE=$(grep -E '^val extVersionCode =' app/build.gradle.kts | awk '{print $NF}')
+          EXT_LIB=$(grep -E '^val extLibVersion =' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_NAME="${EXT_LIB}.${VERSION_CODE}"
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "ext_lib=$EXT_LIB" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "Built APK: $APK_PATH (v$VERSION_NAME / code $VERSION_CODE)"
+
+      - name: Generate Mihon extension store index
+        run: |
+          python3 scripts/generate_index.py \
+            --apk "${{ steps.meta.outputs.apk_path }}" \
+            --icon "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" \
+            --out-dir "repo-dist" \
+            --repo-owner "${{ github.repository_owner }}" \
+            --repo-name "${{ github.event.repository.name }}" \
+            --repo-branch "repo" \
+            --version-code "${{ steps.meta.outputs.version_code }}" \
+            --version-name "${{ steps.meta.outputs.version_name }}" \
+            --ext-lib "${{ steps.meta.outputs.ext_lib }}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: neosekai-v${{ steps.meta.outputs.version_name }}-apk
+          path: repo-dist/apk/*.apk
+
+      - name: Publish extension store to repo branch
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: repo
+          publish_dir: ./repo-dist
+          force_orphan: true
+          commit_message: "Publish NeoSekai v${{ steps.meta.outputs.version_name }}"
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.meta.outputs.version_name }}"
+          APK_FILE="repo-dist/apk/neosekai-v${{ steps.meta.outputs.version_name }}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --title "NeoSekai $TAG" \
+              --notes "NeoSekai Mihon extension (TachiyomiX ${{ steps.meta.outputs.ext_lib }}). Install directly from APK or subscribe via the Mihon Extension Store URL in README."
+          fi
