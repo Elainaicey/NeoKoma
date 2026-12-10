@@ -96,5 +96,7 @@ dependencies {
     testImplementation(libs.coroutines.test)
     testImplementation(libs.serialization.json)
     testImplementation(libs.okhttp)
-    testImplementation(libs.tachiyomix)
+    testImplementation(libs.tachiyomix) {
+        exclude(group = "io.reactivex")
+    }
 }
