@@ -125,7 +125,7 @@ def main() -> None:
                             "language": lang,
                             "homeUrl": "https://neosek.ai",
                             "mirrorUrls": [
-                                "https://api.neosek.ai",
+                                "https://neosekai.net",
                             ],
                             "message": None,
                         }

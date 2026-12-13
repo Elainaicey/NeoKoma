@@ -7,6 +7,8 @@ data class SearchFilterState(
     val mode: String = MODE_LIST,
     val rankingMetric: String = "views",
     val rankingPeriod: String = "day",
+    val includeTags: String = "",
+    val excludeTags: String = "",
     val sort: String? = null,
     val categoryId: Int? = null,
     val ratings: List<String> = emptyList(),
@@ -30,7 +32,7 @@ object NeoSekaiFilters {
         name = "浏览模式",
         values = arrayOf(
             NamedOption("普通列表 / 搜索", SearchFilterState.MODE_LIST),
-            NamedOption("排行榜（忽略关键词与排序）", SearchFilterState.MODE_RANKING),
+            NamedOption("排行榜（忽略关键词、标签与排序）", SearchFilterState.MODE_RANKING),
         ),
     )
 
@@ -51,6 +53,14 @@ object NeoSekaiFilters {
             NamedOption("月榜", "month"),
             NamedOption("总榜", "all"),
         ),
+    )
+
+    private class IncludeTagsFilter : Filter.Text(
+        name = "包含标签（逗号分隔，如 全彩, female:黑丝 或标签 ID）",
+    )
+
+    private class ExcludeTagsFilter : Filter.Text(
+        name = "排除标签（逗号分隔，如 other:渣翻, 机翻 或标签 ID）",
     )
 
     private class SortFilter : Filter.Select<NamedOption>(
@@ -88,17 +98,17 @@ object NeoSekaiFilters {
     private class OptionCheckBox(name: String, val value: String) : Filter.CheckBox(name)
 
     private class RatingGroup : Filter.Group<OptionCheckBox>(
-        name = "分级（不选则默认全部可见）",
+        name = "分级（不选则跟随站内默认过滤）",
         state = listOf(
             OptionCheckBox("全年龄", "all"),
             OptionCheckBox("R15", "r15"),
             OptionCheckBox("R18", "r18"),
-            OptionCheckBox("R18G（需登录态）", "r18g"),
+            OptionCheckBox("R18G", "r18g"),
         ),
     )
 
     private class LanguageGroup : Filter.Group<OptionCheckBox>(
-        name = "语言（不选则使用设置默认）",
+        name = "语言（不选则跟随站内默认过滤）",
         state = listOf(
             OptionCheckBox("中文", "zh"),
             OptionCheckBox("日语", "ja"),
@@ -134,6 +144,9 @@ object NeoSekaiFilters {
         RankingMetricFilter(),
         RankingPeriodFilter(),
         Filter.Separator(),
+        IncludeTagsFilter(),
+        ExcludeTagsFilter(),
+        Filter.Separator(),
         SortFilter(),
         CategoryFilter(),
         TranslationStatusFilter(),
@@ -146,6 +159,8 @@ object NeoSekaiFilters {
         var mode = SearchFilterState.MODE_LIST
         var rankingMetric = "views"
         var rankingPeriod = "day"
+        var includeTags = ""
+        var excludeTags = ""
         var sort: String? = null
         var categoryId: Int? = null
         var ratings = emptyList<String>()
@@ -158,6 +173,8 @@ object NeoSekaiFilters {
                 is ModeFilter -> mode = filter.values[filter.state].value ?: SearchFilterState.MODE_LIST
                 is RankingMetricFilter -> rankingMetric = filter.values[filter.state].value ?: "views"
                 is RankingPeriodFilter -> rankingPeriod = filter.values[filter.state].value ?: "day"
+                is IncludeTagsFilter -> includeTags = filter.state
+                is ExcludeTagsFilter -> excludeTags = filter.state
                 is SortFilter -> sort = filter.values[filter.state].value
                 is CategoryFilter -> categoryId = filter.values[filter.state].value?.toIntOrNull()
                 is RatingGroup -> ratings = filter.state.filter { it.state }.map { it.value }
@@ -172,6 +189,8 @@ object NeoSekaiFilters {
             mode = mode,
             rankingMetric = rankingMetric,
             rankingPeriod = rankingPeriod,
+            includeTags = includeTags,
+            excludeTags = excludeTags,
             sort = sort,
             categoryId = categoryId,
             ratings = ratings,

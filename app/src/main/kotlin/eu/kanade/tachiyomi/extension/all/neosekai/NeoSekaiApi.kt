@@ -19,8 +19,22 @@ class NeoSekaiApiException(
     val retryAfterSeconds: Long? = null,
 ) : IOException(message)
 
+data class ParsedTagToken(
+    val raw: String,
+    val directId: Long? = null,
+    val namespace: String? = null,
+    val name: String = "",
+) {
+    val cacheKey: String
+        get() = when {
+            directId != null -> "id:$directId"
+            !namespace.isNullOrBlank() -> "ns:${namespace.lowercase(Locale.ROOT)}:${name.lowercase(Locale.ROOT)}"
+            else -> "q:${name.lowercase(Locale.ROOT)}"
+        }
+}
+
 /**
- * Pure Kotlin API builder, JSON envelope parser, and metadata formatter.
+ * Pure Kotlin API builder, JSON envelope parser, tag parser, and metadata formatter.
  * Kept completely decoupled from Android runtime classes for deterministic JVM unit testing.
  */
 object NeoSekaiApi {
@@ -40,12 +54,45 @@ object NeoSekaiApi {
     val RETRYABLE_CODES: Set<Int> = setOf(10006, 10009, 72012)
 
     private val DIRECT_ID_REGEX = Regex(
-        """^(?:id\s*[:：]\s*|https?://(?:www\.)?neosek\.ai/manga/|/?manga/)(\d+)(?:/.*)?$""",
+        """^(?:id\s*[:：]\s*|https?://(?:www\.)?(?:neosek\.ai|neosekai\.net)/manga/|/?manga/)(\d+)(?:/.*)?$""",
         RegexOption.IGNORE_CASE,
     )
     private val MANGA_URL_ID_REGEX = Regex("""/manga/(\d+)""")
     private val CHAPTER_URL_UNIT_REGEX = Regex("""/manga/\d+/(\d+)""")
     private val PURE_DIGITS_REGEX = Regex("""^\d+$""")
+    private val TAG_SPLIT_REGEX = Regex("""[,，;；\r\n]+""")
+
+    private val NAMESPACE_ALIASES: Map<String, String> = mapOf(
+        "p" to "parody",
+        "parody" to "parody",
+        "t" to "genre",
+        "genre" to "genre",
+        "c" to "character",
+        "character" to "character",
+        "a" to "artist",
+        "artist" to "artist",
+        "g" to "circle",
+        "circle" to "circle",
+        "v" to "cv",
+        "cv" to "cv",
+        "f" to "female",
+        "female" to "female",
+        "m" to "male",
+        "male" to "male",
+        "x" to "mixed",
+        "mixed" to "mixed",
+        "o" to "other",
+        "other" to "other",
+    )
+
+    private val ONE_SHOT_CATEGORY_CODES: Set<String> = setOf(
+        "doujinshi",
+        "artist_cg",
+        "game_cg",
+        "image_set",
+        "cosplay",
+        "other",
+    )
 
     fun extractDirectWorkId(query: String): Long? {
         val trimmed = query.trim()
@@ -67,13 +114,85 @@ object NeoSekaiApi {
 
     fun chapterPath(workId: Long, unitId: Long): String = "/manga/$workId/$unitId"
 
+    fun parseTagTokens(rawInput: String): List<ParsedTagToken> {
+        if (rawInput.isBlank()) return emptyList()
+        return rawInput
+            .split(TAG_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapNotNull { token ->
+                val cleaned = token.removePrefix("-").trim()
+                if (cleaned.isEmpty()) return@mapNotNull null
+
+                if (PURE_DIGITS_REGEX.matches(cleaned)) {
+                    val id = cleaned.toLongOrNull()
+                    if (id != null && id > 0L) {
+                        return@mapNotNull ParsedTagToken(raw = token, directId = id)
+                    }
+                }
+
+                val colonIdx = cleaned.indexOfFirst { it == ':' || it == '：' }
+                if (colonIdx > 0 && colonIdx < cleaned.lastIndex) {
+                    val nsCandidate = cleaned.substring(0, colonIdx).trim().lowercase(Locale.ROOT)
+                    val normalizedNs = NAMESPACE_ALIASES[nsCandidate]
+                    if (normalizedNs != null) {
+                        val value = stripTagDecorators(cleaned.substring(colonIdx + 1))
+                        if (value.isNotEmpty()) {
+                            return@mapNotNull ParsedTagToken(
+                                raw = token,
+                                namespace = normalizedNs,
+                                name = value,
+                            )
+                        }
+                    }
+                }
+
+                val plainName = stripTagDecorators(cleaned)
+                if (plainName.isEmpty()) {
+                    null
+                } else {
+                    ParsedTagToken(raw = token, name = plainName)
+                }
+            }
+            .distinctBy { it.cacheKey }
+    }
+
+    private fun stripTagDecorators(raw: String): String {
+        var s = raw.trim()
+        if (s.endsWith("$")) {
+            s = s.dropLast(1).trim()
+        }
+        if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            s = s.substring(1, s.length - 1).trim()
+        }
+        return s
+    }
+
+    fun pickBestTagMatch(
+        items: List<TagSearchItemDto>,
+        name: String,
+        namespace: String? = null,
+    ): TagSearchItemDto? {
+        if (items.isEmpty()) return null
+        val scoped = if (!namespace.isNullOrBlank()) {
+            items.filter { it.namespace.equals(namespace, ignoreCase = true) }.ifEmpty { items }
+        } else {
+            items
+        }
+        val exactName = scoped.firstOrNull { it.name.equals(name, ignoreCase = true) }
+        if (exactName != null) return exactName
+        val exactAlias = scoped.firstOrNull { item ->
+            item.aliases.any { it.equals(name, ignoreCase = true) }
+        }
+        return exactAlias ?: scoped.firstOrNull()
+    }
+
     fun buildPopularUrl(config: NeoSekaiConfig, cursor: String?): HttpUrl {
         val builder = "${config.apiBaseUrl}/works".toHttpUrl().newBuilder()
             .addQueryParameter("content_type", CONTENT_TYPE_MANGA)
             .addQueryParameter("sort", config.popularSort.ifBlank { "hot" })
             .addQueryParameter("limit", DEFAULT_LIST_LIMIT.toString())
 
-        applyGlobalPreferences(builder, config, overrideLanguages = emptyList())
         if (!cursor.isNullOrBlank()) {
             builder.addQueryParameter("cursor", cursor)
         }
@@ -86,7 +205,6 @@ object NeoSekaiApi {
             .addQueryParameter("sort", "latest")
             .addQueryParameter("limit", DEFAULT_LIST_LIMIT.toString())
 
-        applyGlobalPreferences(builder, config, overrideLanguages = emptyList())
         if (!cursor.isNullOrBlank()) {
             builder.addQueryParameter("cursor", cursor)
         }
@@ -98,6 +216,8 @@ object NeoSekaiApi {
         query: String,
         filterState: SearchFilterState,
         cursor: String?,
+        includeTagIds: List<Long> = emptyList(),
+        excludeTagIds: List<Long> = emptyList(),
     ): HttpUrl {
         if (filterState.mode == SearchFilterState.MODE_RANKING) {
             return buildRankingsUrl(config, filterState)
@@ -124,8 +244,17 @@ object NeoSekaiApi {
         filterState.categoryId?.let {
             builder.addQueryParameter("category", it.toString())
         }
+        if (includeTagIds.isNotEmpty()) {
+            builder.addQueryParameter("tag", includeTagIds.distinct().joinToString(","))
+        }
+        if (excludeTagIds.isNotEmpty()) {
+            builder.addQueryParameter("exclude_tag", excludeTagIds.distinct().joinToString(","))
+        }
         if (filterState.ratings.isNotEmpty()) {
             builder.addQueryParameter("rating", filterState.ratings.joinToString(","))
+        }
+        if (filterState.languages.isNotEmpty()) {
+            builder.addQueryParameter("language", filterState.languages.joinToString(","))
         }
         filterState.translationStatus?.let {
             builder.addQueryParameter("translation_status", it)
@@ -133,8 +262,6 @@ object NeoSekaiApi {
         filterState.serialStatus?.let {
             builder.addQueryParameter("serial_status", it)
         }
-
-        applyGlobalPreferences(builder, config, overrideLanguages = filterState.languages)
         if (!cursor.isNullOrBlank()) {
             builder.addQueryParameter("cursor", cursor)
         }
@@ -150,6 +277,29 @@ object NeoSekaiApi {
 
         if (filterState.ratings.isNotEmpty()) {
             builder.addQueryParameter("rating", filterState.ratings.joinToString(","))
+        }
+        return builder.build()
+    }
+
+    fun buildTagLookupUrl(config: NeoSekaiConfig, namespace: String, name: String): HttpUrl {
+        return "${config.apiBaseUrl}/tags/lookup".toHttpUrl().newBuilder()
+            .addQueryParameter("namespace", namespace)
+            .addQueryParameter("name", name)
+            .build()
+    }
+
+    fun buildTagSearchUrl(
+        config: NeoSekaiConfig,
+        query: String,
+        namespace: String? = null,
+        pageSize: Int = 10,
+    ): HttpUrl {
+        val builder = "${config.apiBaseUrl}/tags".toHttpUrl().newBuilder()
+            .addQueryParameter("q", query)
+            .addQueryParameter("sort", "works")
+            .addQueryParameter("page_size", pageSize.toString())
+        if (!namespace.isNullOrBlank()) {
+            builder.addQueryParameter("namespace", namespace)
         }
         return builder.build()
     }
@@ -176,24 +326,6 @@ object NeoSekaiApi {
 
     fun buildMediaUrlsEndpoint(config: NeoSekaiConfig): HttpUrl {
         return "${config.apiBaseUrl}/media/urls".toHttpUrl()
-    }
-
-    private fun applyGlobalPreferences(
-        builder: HttpUrl.Builder,
-        config: NeoSekaiConfig,
-        overrideLanguages: List<String>,
-    ) {
-        val languages = if (overrideLanguages.isNotEmpty()) {
-            overrideLanguages
-        } else {
-            config.defaultLanguages.sorted()
-        }
-        if (languages.isNotEmpty()) {
-            builder.addQueryParameter("language", languages.joinToString(","))
-        }
-        if (config.disableDefaultFilter) {
-            builder.addQueryParameter("filter", "off")
-        }
     }
 
     inline fun <reified T> parseEnvelope(body: String, hasToken: Boolean): T {
@@ -255,7 +387,7 @@ object NeoSekaiApi {
         val friendly = when (code) {
             10001 -> "请求参数错误：$message"
             10002 -> if (hasToken) {
-                "API Token 无效、已过期或已吊销，请在插件设置中更新（https://neosek.ai/me/api-tokens）"
+                "API Token 无效、已过期或已吊销，请在插件设置中更新（/me/api-tokens）"
             } else {
                 "该内容需要登录，请在插件设置中填写 API Token 或通过 WebView 登录"
             }
@@ -264,7 +396,7 @@ object NeoSekaiApi {
                 "session_only" -> "该操作仅支持在网页端执行"
                 else -> "无权访问该内容：$message"
             }
-            10004 -> "未找到该作品或章节（可能已隐藏、删除或无权查看）"
+            10004 -> "未找到该作品、章节或标签（可能已隐藏、删除或无权查看）"
             10006 -> {
                 val wait = errorData?.retryAfter?.let { "（约 ${it}s 后恢复）" }.orEmpty()
                 "请求过于频繁，已触发限流$wait，请稍后再试"
@@ -304,23 +436,12 @@ object NeoSekaiApi {
         }
     }
 
-    fun resolvePreferredTitle(
-        defaultTitle: String,
-        titles: List<WorkTitleDto>,
-        preference: String,
-    ): String {
-        if (titles.isEmpty()) return defaultTitle
-        return when (preference) {
-            NeoSekaiConfig.TITLE_PREF_ZH -> {
-                titles.firstOrNull { it.lang.startsWith("zh", ignoreCase = true) && it.text.isNotBlank() }?.text
-                    ?: defaultTitle
-            }
-            NeoSekaiConfig.TITLE_PREF_ORIGINAL -> {
-                titles.firstOrNull { it.original && it.text.isNotBlank() }?.text
-                    ?: defaultTitle
-            }
-            else -> defaultTitle
-        }.ifBlank { defaultTitle }
+    fun shouldFetchOnce(detail: WorkDetailDto): Boolean {
+        val status = detail.serialStatus?.lowercase(Locale.ROOT)
+        if (status == "completed") return true
+        if (status == "ongoing") return false
+        val categoryCode = detail.category?.code?.lowercase(Locale.ROOT)
+        return detail.unitCount == 1 && categoryCode in ONE_SHOT_CATEGORY_CODES
     }
 
     fun formatAuthorsAndArtists(creators: List<CreatorDto>): Pair<String?, String?> {
@@ -448,7 +569,6 @@ object NeoSekaiApi {
                 meta += "统计：${statParts.joinToString(" · ")}"
             }
         }
-
         if (detail.viewer?.canRead == false) {
             val reason = detail.viewer.readBlockReason?.takeIf { it.isNotBlank() } ?: "需要登录或权限"
             meta += "阅读提示：当前受限（$reason）"

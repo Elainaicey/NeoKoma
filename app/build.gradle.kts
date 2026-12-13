@@ -9,7 +9,7 @@ plugins {
 val extName = "NeoSekai"
 val extPkgSuffix = "all.neosekai"
 val extClass = ".NeoSekai"
-val extVersionCode = 1
+val extVersionCode = 2
 val extLibVersion = "1.6"
 val extVersionName = "$extLibVersion.$extVersionCode"
 // Content Warning: 0 = Safe, 1 = Mixed (Safe + R18/R18G), 2 = NSFW

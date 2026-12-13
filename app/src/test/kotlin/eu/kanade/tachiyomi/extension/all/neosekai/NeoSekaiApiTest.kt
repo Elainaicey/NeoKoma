@@ -11,22 +11,62 @@ import org.junit.Test
 class NeoSekaiApiTest {
 
     @Test
-    fun `extractDirectWorkId parses id prefix and full URLs`() {
+    fun `extractDirectWorkId parses id prefix and both main and backup site URLs`() {
         assertEquals(246790L, NeoSekaiApi.extractDirectWorkId("id:246790"))
         assertEquals(246790L, NeoSekaiApi.extractDirectWorkId("ID：246790"))
         assertEquals(246790L, NeoSekaiApi.extractDirectWorkId("https://neosek.ai/manga/246790"))
         assertEquals(246790L, NeoSekaiApi.extractDirectWorkId("https://neosek.ai/manga/246790/681201"))
+        assertEquals(252128L, NeoSekaiApi.extractDirectWorkId("https://neosekai.net/manga/252128"))
         assertEquals(544L, NeoSekaiApi.extractDirectWorkId("/manga/544"))
         assertNull(NeoSekaiApi.extractDirectWorkId("love"))
         assertNull(NeoSekaiApi.extractDirectWorkId("RJ01234567"))
     }
 
     @Test
-    fun `buildSearchOrFilterUrl chooses search vs works vs rankings properly`() {
+    fun `parseTagTokens handles IDs, namespaces, aliases, quotes, and multi-word tags`() {
+        val tokens = NeoSekaiApi.parseTagTokens(
+            """187, f:黑丝，o:"全彩"$ ; parody:blue archive, -genre:爱情""",
+        )
+        assertEquals(5, tokens.size)
+
+        assertEquals(187L, tokens[0].directId)
+        assertEquals("female", tokens[1].namespace)
+        assertEquals("黑丝", tokens[1].name)
+        assertEquals("other", tokens[2].namespace)
+        assertEquals("全彩", tokens[2].name)
+        assertEquals("parody", tokens[3].namespace)
+        assertEquals("blue archive", tokens[3].name)
+        assertEquals("genre", tokens[4].namespace)
+        assertEquals("爱情", tokens[4].name)
+    }
+
+    @Test
+    fun `parseEnvelope decodes tag lookup and tag search responses and picks best match`() {
+        val lookupJson = """
+            {"code":0,"message":"success","data":{"id":187,"namespace":{"code":"other","name":"其他"},"name":"全彩","aliases":["full color"],"work_count":13225}}
+        """.trimIndent()
+        val lookup = NeoSekaiApi.parseEnvelope<TagLookupData>(lookupJson, hasToken = false)
+        assertEquals(187L, lookup.id)
+        assertEquals("other", lookup.namespace?.code)
+        assertEquals("全彩", lookup.name)
+
+        val searchJson = """
+            {"code":0,"message":"success","data":{"items":[
+              {"id":12204,"namespace":"genre","name":"黑丝","aliases":[],"work_count":79},
+              {"id":18496,"namespace":"genre","name":"黑丝裤袜","aliases":[],"work_count":7},
+              {"id":24039,"namespace":"female","name":"黑丝","aliases":[],"work_count":3}
+            ]}}
+        """.trimIndent()
+        val search = NeoSekaiApi.parseEnvelope<TagSearchData>(searchJson, hasToken = false)
+        assertEquals(12204L, NeoSekaiApi.pickBestTagMatch(search.items, "黑丝")?.id)
+        assertEquals(24039L, NeoSekaiApi.pickBestTagMatch(search.items, "黑丝", namespace = "female")?.id)
+    }
+
+    @Test
+    fun `buildSearchOrFilterUrl chooses search vs works vs rankings and attaches tag IDs`() {
         val config = NeoSekaiConfig(
-            apiBaseUrl = NeoSekaiConfig.OFFICIAL_API_URL,
-            disableDefaultFilter = true,
-            defaultLanguages = setOf("zh", "ja"),
+            webBaseUrl = NeoSekaiConfig.BACKUP_SITE_URL,
+            apiBaseUrl = "${NeoSekaiConfig.BACKUP_SITE_URL}/api/v1",
         )
 
         val searchUrl = NeoSekaiApi.buildSearchOrFilterUrl(
@@ -35,33 +75,39 @@ class NeoSekaiApiTest {
             filterState = SearchFilterState(
                 categoryId = 1,
                 ratings = listOf("r18", "r18g"),
+                languages = listOf("zh", "ja"),
             ),
             cursor = "abc123",
+            includeTagIds = listOf(187L, 12204L),
+            excludeTagIds = listOf(112L),
         )
+        assertEquals("neosekai.net", searchUrl.host)
         assertEquals("/api/v1/search", searchUrl.encodedPath)
         assertEquals("manga", searchUrl.queryParameter("content_type"))
         assertEquals("female:黑丝", searchUrl.queryParameter("q"))
         assertEquals("relevance", searchUrl.queryParameter("sort"))
         assertEquals("1", searchUrl.queryParameter("category"))
+        assertEquals("187,12204", searchUrl.queryParameter("tag"))
+        assertEquals("112", searchUrl.queryParameter("exclude_tag"))
         assertEquals("r18,r18g", searchUrl.queryParameter("rating"))
-        assertEquals("ja,zh", searchUrl.queryParameter("language"))
-        assertEquals("off", searchUrl.queryParameter("filter"))
+        assertEquals("zh,ja", searchUrl.queryParameter("language"))
+        assertNull(searchUrl.queryParameter("filter"))
         assertEquals("abc123", searchUrl.queryParameter("cursor"))
 
         val browseUrl = NeoSekaiApi.buildSearchOrFilterUrl(
             config = config,
             query = "",
             filterState = SearchFilterState(
-                sort = "relevance",
-                languages = listOf("zh"),
+                sort = "hot",
                 translationStatus = "translated",
                 serialStatus = "completed",
             ),
             cursor = null,
+            includeTagIds = listOf(187L),
         )
         assertEquals("/api/v1/works", browseUrl.encodedPath)
-        assertEquals("latest", browseUrl.queryParameter("sort"))
-        assertEquals("zh", browseUrl.queryParameter("language"))
+        assertEquals("hot", browseUrl.queryParameter("sort"))
+        assertEquals("187", browseUrl.queryParameter("tag"))
         assertEquals("translated", browseUrl.queryParameter("translation_status"))
         assertEquals("completed", browseUrl.queryParameter("serial_status"))
 
@@ -80,6 +126,41 @@ class NeoSekaiApiTest {
         assertEquals("favorites", rankUrl.queryParameter("metric"))
         assertEquals("week", rankUrl.queryParameter("period"))
         assertEquals("all", rankUrl.queryParameter("rating"))
+    }
+
+    @Test
+    fun `shouldFetchOnce marks completed works and one-shot doujinshi but keeps ongoing serials updating`() {
+        val completedManhwa = WorkDetailDto(
+            id = 246790,
+            category = CategoryDto(id = 25, code = "manhwa", name = "韩漫"),
+            serialStatus = "completed",
+            unitCount = 155,
+        )
+        assertTrue(NeoSekaiApi.shouldFetchOnce(completedManhwa))
+
+        val oneShotDoujinshi = WorkDetailDto(
+            id = 246445,
+            category = CategoryDto(id = 1, code = "doujinshi", name = "同人志"),
+            serialStatus = null,
+            unitCount = 1,
+        )
+        assertTrue(NeoSekaiApi.shouldFetchOnce(oneShotDoujinshi))
+
+        val ongoingDoujinshi = WorkDetailDto(
+            id = 999,
+            category = CategoryDto(id = 1, code = "doujinshi", name = "同人志"),
+            serialStatus = "ongoing",
+            unitCount = 1,
+        )
+        assertFalse(NeoSekaiApi.shouldFetchOnce(ongoingDoujinshi))
+
+        val multiChapterCommercial = WorkDetailDto(
+            id = 888,
+            category = CategoryDto(id = 2, code = "commercial", name = "商业漫画"),
+            serialStatus = null,
+            unitCount = 12,
+        )
+        assertFalse(NeoSekaiApi.shouldFetchOnce(multiChapterCommercial))
     }
 
     @Test
@@ -127,8 +208,6 @@ class NeoSekaiApiTest {
         val detail = NeoSekaiApi.parseEnvelope<WorkDetailDto>(sampleJson, hasToken = false)
         assertEquals(246790L, detail.id)
         assertEquals(2509610669L, detail.sizeBytes)
-        assertEquals("问题王子", NeoSekaiApi.resolvePreferredTitle(detail.title, detail.titles, NeoSekaiConfig.TITLE_PREF_ZH))
-        assertEquals("문제적 왕자님", NeoSekaiApi.resolvePreferredTitle(detail.title, detail.titles, NeoSekaiConfig.TITLE_PREF_ORIGINAL))
         assertEquals(SManga.COMPLETED, NeoSekaiApi.mapSerialStatus(detail.serialStatus))
 
         val (author, artist) = NeoSekaiApi.formatAuthorsAndArtists(detail.creators)
@@ -158,6 +237,32 @@ class NeoSekaiApiTest {
 
         val singleBlank = UnitDto(id = 100, workId = 544, sort = 0, title = "", itemCount = 24)
         assertEquals("正文 (24P)", NeoSekaiApi.formatChapterName(singleBlank, totalUnits = 1))
+    }
+
+    @Test
+    fun `MediaFallbackRegistry embeds and parses fragment metadata accurately`() {
+        val registry = MediaFallbackRegistry()
+        val image = MediaImageDto(
+            uid = "lh5hbjry5pwe6dg7apg2wpaida",
+            styles = listOf(
+                MediaStyleDto("medium", 674, 960, MediaFileDto("https://cdn.example/medium.webp")),
+                MediaStyleDto("large", 1348, 1920, MediaFileDto("https://cdn.example/large.webp", listOf("https://cdn2.example/large.webp"))),
+            ),
+            original = MediaVariantDto(2878, 4098, MediaFileDto("https://cdn.example/orig.jpg")),
+        )
+
+        val selected = registry.selectAndRegister(image, MediaFallbackRegistry.QUALITY_LARGE)
+        assertEquals("https://cdn.example/large.webp#nk=lh5hbjry5pwe6dg7apg2wpaida&q=large", selected)
+        assertEquals("https://cdn.example/large.webp", MediaFallbackRegistry.stripFragment(selected!!))
+
+        val meta = MediaFallbackRegistry.parseFragmentMeta("nk=lh5hbjry5pwe6dg7apg2wpaida&q=large")
+        assertNotNull(meta)
+        assertEquals("lh5hbjry5pwe6dg7apg2wpaida", meta!!.uid)
+        assertEquals("large", meta.preferredQuality)
+
+        val entry = registry.lookup(selected)
+        assertNotNull(entry)
+        assertEquals(listOf("https://cdn2.example/large.webp"), entry!!.fallbacks)
     }
 
     @Test

@@ -245,3 +245,25 @@ data class MediaUrlsRawData(
     val items: JsonElement? = null,
     val missing: List<String> = emptyList(),
 )
+
+@Serializable
+data class TagLookupData(
+    val id: Long,
+    val namespace: TagNamespaceDto? = null,
+    val name: String = "",
+    val aliases: List<String> = emptyList(),
+)
+
+@Serializable
+data class TagSearchData(
+    val items: List<TagSearchItemDto> = emptyList(),
+)
+
+@Serializable
+data class TagSearchItemDto(
+    val id: Long,
+    val namespace: String = "",
+    val name: String = "",
+    val aliases: List<String> = emptyList(),
+    @SerialName("work_count") val workCount: Long = 0,
+)

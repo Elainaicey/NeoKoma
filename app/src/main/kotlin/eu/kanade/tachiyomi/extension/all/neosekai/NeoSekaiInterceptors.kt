@@ -158,9 +158,10 @@ class ApiRetryInterceptor(
 }
 
 /**
- * Intercepts image requests registered in [MediaFallbackRegistry]:
+ * Intercepts image requests registered in [MediaFallbackRegistry] OR carrying `#nk=<uid>&q=<quality>`
+ * URL fragment metadata (enabling cross-restart self-healing when the in-memory registry is cold):
  * 1) On primary failure (IOException, 403/404/410, or 5xx), tries all API-provided fallbacks[].
- * 2) If all mirrors fail, refreshes image URLs via POST /media/urls using image.uid and retries once.
+ * 2) If all mirrors fail (or registry is cold), refreshes image URLs via POST /media/urls using uid.
  */
 class ImageFallbackInterceptor(
     private val registry: MediaFallbackRegistry,
@@ -169,20 +170,31 @@ class ImageFallbackInterceptor(
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
-        val entry = registry.lookup(originalRequest.url.toString())
-            ?: return chain.proceed(originalRequest)
+        val fullUrl = originalRequest.url.toString()
+        val entry = registry.lookup(fullUrl)
+        val fragmentMeta = MediaFallbackRegistry.parseFragmentMeta(originalRequest.url.fragment)
+
+        if (entry == null && fragmentMeta == null) {
+            return chain.proceed(originalRequest)
+        }
+
+        val uid = entry?.uid?.takeIf { it.isNotBlank() } ?: fragmentMeta?.uid.orEmpty()
+        val preferredQuality = entry?.preferredQuality?.takeIf { it.isNotBlank() }
+            ?: fragmentMeta?.preferredQuality
+            ?: MediaFallbackRegistry.QUALITY_ORIGINAL
+        val cleanPrimary = MediaFallbackRegistry.stripFragment(fullUrl)
 
         var lastResponse: Response? = null
         var lastException: IOException? = null
 
         val candidateUrls = buildList {
-            add(originalRequest.url.toString())
-            addAll(entry.fallbacks)
+            add(cleanPrimary)
+            entry?.fallbacks?.forEach { add(MediaFallbackRegistry.stripFragment(it)) }
         }.distinct()
 
         for (candidate in candidateUrls) {
             try {
-                val req = if (candidate == originalRequest.url.toString()) {
+                val req = if (candidate == cleanPrimary) {
                     originalRequest
                 } else {
                     originalRequest.newBuilder()
@@ -206,13 +218,13 @@ class ImageFallbackInterceptor(
             }
         }
 
-        // All mirrors failed -> attempt official POST /media/urls refresh by uid
-        if (entry.uid.isNotBlank()) {
-            val refreshed = refreshMediaFile(chain, entry)
+        // All mirrors failed (or cold cache after restart) -> attempt official POST /media/urls refresh
+        if (uid.isNotBlank()) {
+            val refreshed = refreshMediaFile(chain, uid, preferredQuality)
             if (refreshed != null) {
                 val refreshedUrls = buildList {
-                    if (refreshed.url.isNotBlank()) add(refreshed.url.trim())
-                    addAll(refreshed.fallbacks.map { it.trim() }.filter { it.isNotEmpty() })
+                    if (refreshed.url.isNotBlank()) add(MediaFallbackRegistry.stripFragment(refreshed.url.trim()))
+                    addAll(refreshed.fallbacks.map { MediaFallbackRegistry.stripFragment(it.trim()) }.filter { it.isNotEmpty() })
                 }.distinct().filterNot { it in candidateUrls }
 
                 for (url in refreshedUrls) {
@@ -225,8 +237,8 @@ class ImageFallbackInterceptor(
                         if (res.isSuccessful) {
                             lastResponse?.close()
                             registry.register(
-                                uid = entry.uid,
-                                preferredQuality = entry.preferredQuality,
+                                uid = uid,
+                                preferredQuality = preferredQuality,
                                 primaryUrl = refreshed.url.trim(),
                                 fallbacks = refreshed.fallbacks,
                             )
@@ -246,10 +258,11 @@ class ImageFallbackInterceptor(
 
     private fun refreshMediaFile(
         chain: Interceptor.Chain,
-        entry: MediaFallbackRegistry.Entry,
+        uid: String,
+        preferredQuality: String,
     ): MediaFileDto? {
         val config = configProvider()
-        val payload = NeoSekaiApi.json.encodeToString(MediaUrlsRequest(uids = listOf(entry.uid)))
+        val payload = NeoSekaiApi.json.encodeToString(MediaUrlsRequest(uids = listOf(uid)))
         val reqBuilder = Request.Builder()
             .url(NeoSekaiApi.buildMediaUrlsEndpoint(config))
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
@@ -264,8 +277,8 @@ class ImageFallbackInterceptor(
                 if (!resp.isSuccessful) return null
                 val body = resp.body.string()
                 val refreshedMap = NeoSekaiApi.parseMediaUrlsResponse(body, config.hasToken)
-                val refreshedImage = refreshedMap[entry.uid] ?: refreshedMap.values.firstOrNull()
-                refreshedImage?.let { MediaFallbackRegistry.selectImageFile(it, entry.preferredQuality) }
+                val refreshedImage = refreshedMap[uid] ?: refreshedMap.values.firstOrNull()
+                refreshedImage?.let { MediaFallbackRegistry.selectImageFile(it, preferredQuality) }
             }
         }.getOrNull()
     }

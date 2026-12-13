@@ -13,6 +13,7 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.serialization.encodeToString
 import okhttp3.HttpUrl
@@ -28,7 +29,8 @@ class NeoSekai : HttpSource(), ConfigurableSource {
 
     override val name: String = "NeoSekai"
 
-    override val baseUrl: String = NeoSekaiConfig.DEFAULT_WEB_BASE_URL
+    override val baseUrl: String
+        get() = currentConfig().webBaseUrl
 
     override val lang: String = "all"
 
@@ -62,12 +64,21 @@ class NeoSekai : HttpSource(), ConfigurableSource {
             .build()
     }
 
-    // Cursor caches keyed by feed stream to bridge Mihon's 1-based page index to API cursor pagination
+    // Thread-safe page-indexed LRU cursor cache so concurrent searches / retries never collide
     private val cursorLock = Any()
-    private var popularNextCursor: String? = null
-    private var latestNextCursor: String? = null
-    private var searchNextCursor: String? = null
-    private var lastSearchSignature: String? = null
+    private val cursorCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_CURSOR_CACHE_ENTRIES
+        }
+    }
+
+    // Thread-safe LRU cache for resolved tag name -> tag ID
+    private val tagCacheLock = Any()
+    private val tagIdCache = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+            return size > MAX_TAG_CACHE_ENTRIES
+        }
+    }
 
     override fun getFilterList(): FilterList = NeoSekaiFilters.createFilterList()
 
@@ -93,21 +104,14 @@ class NeoSekai : HttpSource(), ConfigurableSource {
 
     override suspend fun getPopularManga(page: Int): MangasPage {
         val config = currentConfig()
-        val cursor = synchronized(cursorLock) {
-            if (page <= 1) {
-                popularNextCursor = null
-                null
-            } else {
-                popularNextCursor ?: return MangasPage(emptyList(), false)
-            }
-        }
+        val streamKey = "popular|${config.apiBaseUrl}|${config.popularSort}"
+        val cursor = lookupCursorForPage(streamKey, page)
+            ?: if (page > 1) return MangasPage(emptyList(), false) else null
 
         val url = NeoSekaiApi.buildPopularUrl(config, cursor)
         val data = fetchApi<WorkListData>(url, config)
 
-        synchronized(cursorLock) {
-            popularNextCursor = data.nextCursor
-        }
+        storeNextCursor(streamKey, page, data.nextCursor)
         return MangasPage(
             mangas = data.items.map { it.toSManga(config) },
             hasNextPage = !data.nextCursor.isNullOrBlank(),
@@ -116,21 +120,14 @@ class NeoSekai : HttpSource(), ConfigurableSource {
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
         val config = currentConfig()
-        val cursor = synchronized(cursorLock) {
-            if (page <= 1) {
-                latestNextCursor = null
-                null
-            } else {
-                latestNextCursor ?: return MangasPage(emptyList(), false)
-            }
-        }
+        val streamKey = "latest|${config.apiBaseUrl}"
+        val cursor = lookupCursorForPage(streamKey, page)
+            ?: if (page > 1) return MangasPage(emptyList(), false) else null
 
         val url = NeoSekaiApi.buildLatestUrl(config, cursor)
         val data = fetchApi<WorkListData>(url, config)
 
-        synchronized(cursorLock) {
-            latestNextCursor = data.nextCursor
-        }
+        storeNextCursor(streamKey, page, data.nextCursor)
         return MangasPage(
             mangas = data.items.map { it.toSManga(config) },
             hasNextPage = !data.nextCursor.isNullOrBlank(),
@@ -169,23 +166,24 @@ class NeoSekai : HttpSource(), ConfigurableSource {
             )
         }
 
-        val signature = "${query.trim()}|$filterState|${config.defaultLanguages}|${config.disableDefaultFilter}"
-        val cursor = synchronized(cursorLock) {
-            if (page <= 1 || signature != lastSearchSignature) {
-                lastSearchSignature = signature
-                searchNextCursor = null
-                null
-            } else {
-                searchNextCursor ?: return MangasPage(emptyList(), false)
-            }
-        }
+        val includeTagIds = resolveTagIds(filterState.includeTags, config)
+        val excludeTagIds = resolveTagIds(filterState.excludeTags, config)
 
-        val url = NeoSekaiApi.buildSearchOrFilterUrl(config, query, filterState, cursor)
+        val streamKey = "search|${config.apiBaseUrl}|${query.trim()}|$filterState|$includeTagIds|$excludeTagIds"
+        val cursor = lookupCursorForPage(streamKey, page)
+            ?: if (page > 1) return MangasPage(emptyList(), false) else null
+
+        val url = NeoSekaiApi.buildSearchOrFilterUrl(
+            config = config,
+            query = query,
+            filterState = filterState,
+            cursor = cursor,
+            includeTagIds = includeTagIds,
+            excludeTagIds = excludeTagIds,
+        )
         val data = fetchApi<WorkListData>(url, config)
 
-        synchronized(cursorLock) {
-            searchNextCursor = data.nextCursor
-        }
+        storeNextCursor(streamKey, page, data.nextCursor)
         return MangasPage(
             mangas = data.items.map { it.toSManga(config) },
             hasNextPage = !data.nextCursor.isNullOrBlank(),
@@ -309,6 +307,73 @@ class NeoSekai : HttpSource(), ConfigurableSource {
         return pages
     }
 
+    private fun lookupCursorForPage(streamKey: String, page: Int): String? {
+        if (page <= 1) return null
+        return synchronized(cursorLock) {
+            cursorCache["$streamKey|p=$page"]
+        }
+    }
+
+    private fun storeNextCursor(streamKey: String, currentPage: Int, nextCursor: String?) {
+        val nextKey = "$streamKey|p=${currentPage + 1}"
+        synchronized(cursorLock) {
+            if (nextCursor.isNullOrBlank()) {
+                cursorCache.remove(nextKey)
+            } else {
+                cursorCache[nextKey] = nextCursor
+            }
+        }
+    }
+
+    private suspend fun resolveTagIds(rawInput: String, config: NeoSekaiConfig): List<Long> {
+        val tokens = NeoSekaiApi.parseTagTokens(rawInput)
+        if (tokens.isEmpty()) return emptyList()
+
+        return tokens.map { token ->
+            token.directId?.let { return@map it }
+
+            val cacheKey = "${config.apiBaseUrl}|${token.cacheKey}"
+            synchronized(tagCacheLock) {
+                tagIdCache[cacheKey]
+            }?.let { return@map it }
+
+            val resolvedId = resolveTagIdFromApi(token, config)
+                ?: throw IOException("未找到标签「${token.raw}」，请检查拼写或加上命名空间（如 female:黑丝）")
+
+            synchronized(tagCacheLock) {
+                tagIdCache[cacheKey] = resolvedId
+            }
+            resolvedId
+        }.distinct()
+    }
+
+    private suspend fun resolveTagIdFromApi(token: ParsedTagToken, config: NeoSekaiConfig): Long? {
+        if (!token.namespace.isNullOrBlank()) {
+            val lookupResult = runCatching {
+                fetchApi<TagLookupData>(
+                    NeoSekaiApi.buildTagLookupUrl(config, token.namespace, token.name),
+                    config,
+                )
+            }
+            lookupResult.getOrNull()?.let { return it.id }
+
+            val err = lookupResult.exceptionOrNull()
+            if (err is NeoSekaiApiException && err.code != 10004) {
+                throw err
+            }
+        }
+
+        val searchData = fetchApi<TagSearchData>(
+            NeoSekaiApi.buildTagSearchUrl(
+                config = config,
+                query = token.name,
+                namespace = token.namespace,
+            ),
+            config,
+        )
+        return NeoSekaiApi.pickBestTagMatch(searchData.items, token.name, token.namespace)?.id
+    }
+
     private suspend fun recoverMediaUrls(
         uids: List<String>,
         config: NeoSekaiConfig,
@@ -367,22 +432,25 @@ class NeoSekai : HttpSource(), ConfigurableSource {
 
     private fun WorkDetailDto.toSManga(config: NeoSekaiConfig): SManga = SManga.create().apply {
         url = NeoSekaiApi.mangaPath(id)
-        title = NeoSekaiApi.resolvePreferredTitle(
-            defaultTitle = this@toSManga.title.ifBlank { "#$id" },
-            titles = titles,
-            preference = config.titlePreference,
-        )
+        title = this@toSManga.title.ifBlank { "#$id" }
         thumbnail_url = mediaRegistry.selectAndRegister(cover, config.coverQuality)
         val (authorStr, artistStr) = NeoSekaiApi.formatAuthorsAndArtists(creators)
         author = authorStr
         artist = artistStr
         status = NeoSekaiApi.mapSerialStatus(serialStatus)
+        update_strategy = if (NeoSekaiApi.shouldFetchOnce(this@toSManga)) {
+            UpdateStrategy.ONLY_FETCH_ONCE
+        } else {
+            UpdateStrategy.ALWAYS_UPDATE
+        }
         genre = NeoSekaiApi.formatGenres(this@toSManga, config.tagFormat).joinToString(", ")
         description = NeoSekaiApi.formatDescription(this@toSManga)
         initialized = true
     }
 
     companion object {
+        private const val MAX_CURSOR_CACHE_ENTRIES = 64
+        private const val MAX_TAG_CACHE_ENTRIES = 256
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

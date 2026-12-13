@@ -44,7 +44,8 @@ class NeoSekaiInterceptorsTest {
         }
 
         val apiConfig = NeoSekaiConfig(
-            apiBaseUrl = "https://api.neosek.ai/api/v1",
+            webBaseUrl = NeoSekaiConfig.BACKUP_SITE_URL,
+            apiBaseUrl = "${NeoSekaiConfig.BACKUP_SITE_URL}/api/v1",
             apiToken = "acgp_test_token_123",
         )
         val client = OkHttpClient.Builder()
@@ -52,7 +53,7 @@ class NeoSekaiInterceptorsTest {
             .addInterceptor(apiTerminal)
             .build()
 
-        client.newCall(Request.Builder().url("https://api.neosek.ai/api/v1/works").build()).execute().use { resp ->
+        client.newCall(Request.Builder().url("https://neosekai.net/api/v1/works").build()).execute().use { resp ->
             assertEquals(200, resp.code)
         }
         assertEquals("Bearer acgp_test_token_123", receivedAuth)
@@ -92,7 +93,7 @@ class NeoSekaiInterceptorsTest {
         }
 
         val slept = mutableListOf<Long>()
-        val config = NeoSekaiConfig(apiBaseUrl = "https://api.neosek.ai/api/v1")
+        val config = NeoSekaiConfig()
         val client = OkHttpClient.Builder()
             .addInterceptor(
                 ApiRetryInterceptor(
@@ -103,7 +104,7 @@ class NeoSekaiInterceptorsTest {
             .addInterceptor(terminal)
             .build()
 
-        client.newCall(Request.Builder().url("https://api.neosek.ai/api/v1/works").build()).execute().use { resp ->
+        client.newCall(Request.Builder().url("https://neosek.ai/api/v1/works").build()).execute().use { resp ->
             assertEquals(200, resp.code)
             assertTrue(resp.body.string().contains("\"code\":0"))
         }
@@ -117,12 +118,12 @@ class NeoSekaiInterceptorsTest {
         val visitedUrls = mutableListOf<String>()
         val terminal = Interceptor { chain ->
             val req = chain.request()
-            val url = req.url.toString()
+            val url = MediaFallbackRegistry.stripFragment(req.url.toString())
             visitedUrls += url
             when (url) {
                 "https://node1.hentai.wiki/primary.jpg" -> stubResponse(req, 502, "", "text/plain")
                 "https://node2.hentai.wiki/fallback1.jpg" -> stubResponse(req, 410, "", "text/plain")
-                "https://api.neosek.ai/api/v1/media/urls" -> {
+                "https://neosek.ai/api/v1/media/urls" -> {
                     mediaRefreshCalls.incrementAndGet()
                     stubResponse(
                         req,
@@ -161,13 +162,13 @@ class NeoSekaiInterceptorsTest {
             primaryUrl = "https://node1.hentai.wiki/primary.jpg",
             fallbacks = listOf("https://node2.hentai.wiki/fallback1.jpg"),
         )
-        val config = NeoSekaiConfig(apiBaseUrl = "https://api.neosek.ai/api/v1")
+        val config = NeoSekaiConfig()
         val client = OkHttpClient.Builder()
             .addInterceptor(ImageFallbackInterceptor(registry) { config })
             .addInterceptor(terminal)
             .build()
 
-        client.newCall(Request.Builder().url("https://node1.hentai.wiki/primary.jpg").build()).execute().use { resp ->
+        client.newCall(Request.Builder().url("https://node1.hentai.wiki/primary.jpg#nk=uid-abc&q=original").build()).execute().use { resp ->
             assertEquals(200, resp.code)
             assertEquals("OK_IMAGE_BYTES", resp.body.string())
         }
@@ -176,10 +177,73 @@ class NeoSekaiInterceptorsTest {
             listOf(
                 "https://node1.hentai.wiki/primary.jpg",
                 "https://node2.hentai.wiki/fallback1.jpg",
-                "https://api.neosek.ai/api/v1/media/urls",
+                "https://neosek.ai/api/v1/media/urls",
                 "https://node3.hentai.wiki/refreshed.jpg",
             ),
             visitedUrls,
         )
+    }
+
+    @Test
+    fun `ImageFallbackInterceptor self-heals via fragment metadata even with cold registry after restart`() {
+        val refreshCalls = AtomicInteger(0)
+        val terminal = Interceptor { chain ->
+            val req = chain.request()
+            val url = MediaFallbackRegistry.stripFragment(req.url.toString())
+            when (url) {
+                "https://expired.hentai.wiki/large.webp" -> stubResponse(req, 410, "", "text/plain")
+                "https://neosekai.net/api/v1/media/urls" -> {
+                    refreshCalls.incrementAndGet()
+                    stubResponse(
+                        req,
+                        200,
+                        """
+                        {
+                          "code": 0,
+                          "message": "success",
+                          "data": {
+                            "items": [
+                              {
+                                "uid": "uid-cold-99",
+                                "styles": [
+                                  {
+                                    "name": "large",
+                                    "width": 1348,
+                                    "height": 1920,
+                                    "file": {
+                                      "url": "https://fresh.hentai.wiki/large.webp",
+                                      "fallbacks": []
+                                    }
+                                  }
+                                ]
+                              }
+                            ],
+                            "missing": []
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                "https://fresh.hentai.wiki/large.webp" -> stubResponse(req, 200, "COLD_HEALED_OK", "image/webp")
+                else -> stubResponse(req, 404, "", "text/plain")
+            }
+        }
+
+        // Completely empty registry simulates cold restart
+        val emptyRegistry = MediaFallbackRegistry()
+        val config = NeoSekaiConfig(
+            webBaseUrl = NeoSekaiConfig.BACKUP_SITE_URL,
+            apiBaseUrl = "${NeoSekaiConfig.BACKUP_SITE_URL}/api/v1",
+        )
+        val client = OkHttpClient.Builder()
+            .addInterceptor(ImageFallbackInterceptor(emptyRegistry) { config })
+            .addInterceptor(terminal)
+            .build()
+
+        client.newCall(Request.Builder().url("https://expired.hentai.wiki/large.webp#nk=uid-cold-99&q=large").build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("COLD_HEALED_OK", resp.body.string())
+        }
+        assertEquals(1, refreshCalls.get())
     }
 }
